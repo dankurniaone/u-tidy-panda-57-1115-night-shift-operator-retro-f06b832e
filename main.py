@@ -1,431 +1,254 @@
 #!/usr/bin/env python3
-"""Night Shift Operator mission patch.
+"""Night Shift Operator mission patch, drawn shape by shape.
 
-Draws one 1024x1024 retro-futuristic mission patch with the standard
-library only and writes it to /output/entry.png. The patch is drawn at
-twice final size and averaged down, so edges stay smooth without any
-image library. Lettering uses a small stroke font defined below, which
-keeps every word crisp and spelled the way it was typed here.
+The emblem is the 3 a.m. keyholder: a shield patch, a glowing arched
+door, and one oversized key whose bow holds a crescent moon with a
+small operator face in its shadow. Flat screen-print colours, a
+dot-matrix lettering style borrowed from night consoles, and big
+ribbon banners so the words still read at sleeve size.
+
+No image files, no fonts, no network. Renders at twice final size
+and averages down to 1024 x 1024 for clean edges.
 """
+
 import math
 import os
-import struct
-import zlib
 
-S = 2048          # drawing size, downscaled to 1024 at the end
-W = H = S
+from PIL import Image, ImageDraw
 
-NAVY = (13, 27, 56)
-NAVY_DEEP = (8, 17, 38)
+SS = 2                      # supersample factor
+W = 1024 * SS
+
+NAVY = (10, 15, 36)
+NAVY_SOFT = (18, 26, 56)
+TEAL = (24, 64, 78)
 CREAM = (246, 234, 205)
-ORANGE = (232, 101, 38)
-MUSTARD = (238, 176, 62)
-TEAL = (38, 150, 148)
-RED = (196, 52, 44)
-INK = (10, 18, 36)
-
-px = bytearray(W * H * 3)
+AMBER = (245, 166, 35)
+AMBER_PALE = (252, 196, 84)
+RED = (205, 52, 44)
+RED_DARK = (148, 34, 32)
 
 
-def put_span(y, x0, x1, rgb):
-    if y < 0 or y >= H:
-        return
-    x0 = max(0, int(x0))
-    x1 = min(W - 1, int(x1))
-    if x1 < x0:
-        return
-    row = y * W * 3
-    chunk = bytes(rgb) * (x1 - x0 + 1)
-    px[row + x0 * 3: row + (x1 + 1) * 3] = chunk
+def u(v):
+    return v * SS
 
 
-def fill_rect(x0, y0, x1, y1, rgb):
-    for y in range(int(y0), int(y1) + 1):
-        put_span(y, x0, x1, rgb)
+def box(x0, y0, x1, y1):
+    return [u(x0), u(y0), u(x1), u(y1)]
 
 
-def fill_circle(cx, cy, r, rgb):
-    r = int(r)
-    for dy in range(-r, r + 1):
-        half = math.sqrt(max(0, r * r - dy * dy))
-        put_span(int(cy) + dy, cx - half, cx + half, rgb)
-
-
-def fill_ring(cx, cy, r_out, r_in, rgb):
-    ro = int(r_out)
-    for dy in range(-ro, ro + 1):
-        outer = math.sqrt(max(0, ro * ro - dy * dy))
-        if abs(dy) < r_in:
-            inner = math.sqrt(max(0, r_in * r_in - dy * dy))
-            put_span(int(cy) + dy, cx - outer, cx - inner, rgb)
-            put_span(int(cy) + dy, cx + inner, cx + outer, rgb)
-        else:
-            put_span(int(cy) + dy, cx - outer, cx + outer, rgb)
-
-
-def fill_polygon(points, rgb):
-    ys = [p[1] for p in points]
-    y0, y1 = int(min(ys)), int(max(ys))
-    n = len(points)
-    for y in range(y0, y1 + 1):
-        nodes = []
-        for i in range(n):
-            x_a, y_a = points[i]
-            x_b, y_b = points[(i + 1) % n]
-            if (y_a <= y < y_b) or (y_b <= y < y_a):
-                t = (y - y_a) / (y_b - y_a)
-                nodes.append(x_a + t * (x_b - x_a))
-        nodes.sort()
-        for i in range(0, len(nodes) - 1, 2):
-            put_span(y, nodes[i], nodes[i + 1], rgb)
-
-
-def thick_line(x0, y0, x1, y1, width, rgb):
-    steps = max(2, int(math.hypot(x1 - x0, y1 - y0) / 3))
-    r = width / 2
-    for i in range(steps + 1):
-        t = i / steps
-        fill_circle(x0 + t * (x1 - x0), y0 + t * (y1 - y0), r, rgb)
-
-
-def thick_polyline(points, width, rgb, close=False):
-    pts = list(points)
-    if close:
-        pts.append(pts[0])
-    for a, b in zip(pts, pts[1:]):
-        thick_line(a[0], a[1], b[0], b[1], width, rgb)
-
-
-def arc(cx, cy, r, a0, a1, width, rgb):
-    steps = max(8, int(abs(a1 - a0) * r / 3))
-    prev = None
-    for i in range(steps + 1):
-        a = a0 + (a1 - a0) * i / steps
-        p = (cx + r * math.cos(a), cy + r * math.sin(a))
-        if prev:
-            thick_line(prev[0], prev[1], p[0], p[1], width, rgb)
-        prev = p
-
-
-def ellipse_ring(cx, cy, rx, ry, tilt, width, rgb, a0=0.0, a1=2 * math.pi):
-    steps = 360
-    prev = None
-    ct, st = math.cos(tilt), math.sin(tilt)
-    for i in range(steps + 1):
-        a = a0 + (a1 - a0) * i / steps
-        ex, ey = rx * math.cos(a), ry * math.sin(a)
-        p = (cx + ex * ct - ey * st, cy + ex * st + ey * ct)
-        if prev:
-            thick_line(prev[0], prev[1], p[0], p[1], width, rgb)
-        prev = p
-
-
-# Stroke font in a unit box, y pointing down. Each glyph is a list of
-# polylines. Only the letters this patch needs are defined.
-FONT = {
-    "A": [[(0, 1), (0.5, 0), (1, 1)], [(0.22, 0.62), (0.78, 0.62)]],
-    "C": [[(0.92, 0.22), (0.62, 0.02), (0.3, 0.08), (0.05, 0.35),
-           (0.05, 0.68), (0.3, 0.94), (0.62, 1.0), (0.92, 0.8)]],
-    "E": [[(0.9, 0), (0.08, 0), (0.08, 1), (0.9, 1)],
-          [(0.08, 0.5), (0.72, 0.5)]],
-    "F": [[(0.9, 0), (0.08, 0), (0.08, 1)], [(0.08, 0.5), (0.7, 0.5)]],
-    "G": [[(0.92, 0.22), (0.62, 0.02), (0.3, 0.08), (0.05, 0.35),
-           (0.05, 0.68), (0.3, 0.94), (0.64, 1.0), (0.95, 0.82),
-           (0.95, 0.55), (0.58, 0.55)]],
-    "H": [[(0.08, 0), (0.08, 1)], [(0.92, 0), (0.92, 1)],
-          [(0.08, 0.5), (0.92, 0.5)]],
-    "I": [[(0.5, 0), (0.5, 1)], [(0.18, 0), (0.82, 0)],
-          [(0.18, 1), (0.82, 1)]],
-    "M": [[(0.04, 1), (0.04, 0), (0.5, 0.55), (0.96, 0), (0.96, 1)]],
-    "N": [[(0.06, 1), (0.06, 0), (0.94, 1), (0.94, 0)]],
-    "O": [[(0.3, 0.03), (0.7, 0.03), (0.97, 0.3), (0.97, 0.72),
-           (0.7, 0.98), (0.3, 0.98), (0.03, 0.72), (0.03, 0.3),
-           (0.3, 0.03)]],
-    "P": [[(0.1, 1), (0.1, 0), (0.68, 0), (0.95, 0.22), (0.95, 0.42),
-           (0.68, 0.58), (0.1, 0.58)]],
-    "R": [[(0.1, 1), (0.1, 0), (0.68, 0), (0.95, 0.22), (0.95, 0.42),
-           (0.68, 0.58), (0.1, 0.58)], [(0.55, 0.58), (0.95, 1)]],
-    "S": [[(0.9, 0.18), (0.62, 0.0), (0.28, 0.06), (0.08, 0.3),
-           (0.3, 0.5), (0.72, 0.56), (0.94, 0.74), (0.74, 0.98),
-           (0.34, 1.0), (0.08, 0.84)]],
-    "T": [[(0.04, 0), (0.96, 0)], [(0.5, 0), (0.5, 1)]],
-    "U": [[(0.06, 0), (0.06, 0.68), (0.3, 0.97), (0.7, 0.97),
-           (0.94, 0.68), (0.94, 0)]],
-    "0": [[(0.3, 0.03), (0.7, 0.03), (0.97, 0.3), (0.97, 0.72),
-           (0.7, 0.98), (0.3, 0.98), (0.03, 0.72), (0.03, 0.3),
-           (0.3, 0.03)], [(0.2, 0.82), (0.8, 0.18)]],
-    "3": [[(0.12, 0.12), (0.55, 0.0), (0.88, 0.18), (0.82, 0.42),
-           (0.45, 0.5)], [(0.45, 0.5), (0.85, 0.58), (0.9, 0.82),
-           (0.55, 1.0), (0.12, 0.88)]],
-    ":": [],
-    ".": [],
-    "-": [[(0.15, 0.5), (0.85, 0.5)]],
-    " ": [],
+# ---------------------------------------------------------------- letters
+# 5x7 dot-matrix glyphs, only the characters this patch uses.
+GLYPHS = {
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "E": ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    "F": ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    "G": ["01110", "10001", "10000", "10111", "10001", "10001", "01111"],
+    "H": ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "I": ["11111", "00100", "00100", "00100", "00100", "00100", "11111"],
+    "N": ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+    "O": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    "R": ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    "T": ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    ":": ["00000", "00100", "00000", "00000", "00000", "00100", "00000"],
+    " ": ["00000"] * 7,
 }
 
 
-def draw_glyph(ch, cx, cy, size, angle, width, rgb):
-    """Draw one glyph centred at (cx, cy), rotated by angle radians."""
-    if ch == ":":
-        for dy in (-0.26, 0.26):
-            ox = -math.sin(angle) * dy * size
-            oy = math.cos(angle) * dy * size
-            fill_circle(cx + ox, cy + oy, width * 0.62, rgb)
-        return
-    if ch == ".":
-        ox = -math.sin(angle) * 0.42 * size
-        oy = math.cos(angle) * 0.42 * size
-        fill_circle(cx + ox, cy + oy, width * 0.62, rgb)
-        return
-    ca, sa = math.cos(angle), math.sin(angle)
-    for stroke in FONT.get(ch, []):
-        pts = []
-        for gx, gy in stroke:
-            lx = (gx - 0.5) * size * 0.78
-            ly = (gy - 0.5) * size
-            pts.append((cx + lx * ca - ly * sa, cy + lx * sa + ly * ca))
-        thick_polyline(pts, width, rgb)
+def text_width(text, px, gap):
+    return len(text) * (5 * px + gap) - gap
 
 
-def arc_text(text, cx, cy, r, centre_angle, size, width, rgb, flip=False):
-    """Letters along a circular arc. flip=True for the bottom of a ring,
-    where letters stand on the inside of the circle."""
-    step = (size * 0.92) / r
-    start = centre_angle - step * (len(text) - 1) / 2
-    for i, ch in enumerate(text):
-        a = start + i * step * (-1 if flip else 1)
-        x = cx + r * math.cos(a)
-        y = cy + r * math.sin(a)
-        rot = a + math.pi / 2 + (math.pi if flip else 0)
-        if flip:
-            # reading order runs the other way around the bottom
-            a = centre_angle + step * (len(text) - 1) / 2 - i * step
-            x = cx + r * math.cos(a)
-            y = cy + r * math.sin(a)
-            rot = a - math.pi / 2
-        draw_glyph(ch, x, y, size, rot, width, rgb)
-
-
-def straight_text(text, cx, cy, size, width, rgb):
-    step = size * 0.92
-    x = cx - step * (len(text) - 1) / 2
+def draw_text(draw, text, cx, cy, px, gap, colour):
+    """Dot-matrix text centred on (cx, cy). px is one dot's size."""
+    x = cx - text_width(text, px, gap) / 2
+    y = cy - 7 * px / 2
+    r = px * 0.42
     for ch in text:
-        draw_glyph(ch, x, cy, size, 0.0, width, rgb)
-        x += step
+        glyph = GLYPHS[ch]
+        for row in range(7):
+            for col in range(5):
+                if glyph[row][col] == "1":
+                    dx = x + col * px + px / 2
+                    dy = y + row * px + px / 2
+                    draw.ellipse(box(dx - r, dy - r, dx + r, dy + r),
+                                 fill=colour)
+        x += 5 * px + gap
 
 
-def star(cx, cy, r, rgb):
+# ---------------------------------------------------------------- shapes
+def shield_points(inset):
+    """Arched-top shield outline, clockwise from the top."""
+    cx, cy, r = 512, 408, 372 - inset
+    flank_top, flank_bot = cy, 742
+    tip_y = 958 - inset
     pts = []
-    for i in range(8):
-        a = -math.pi / 2 + i * math.pi / 4
-        rad = r if i % 2 == 0 else r * 0.32
-        pts.append((cx + rad * math.cos(a), cy + rad * math.sin(a)))
-    fill_polygon(pts, rgb)
+    for deg in range(-90, 1, 3):             # arch: top down to right side
+        a = math.radians(deg)
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    pts.append((cx + r, flank_bot))          # right flank
+    for t in range(1, 25):                   # curve into the bottom point
+        f = t / 24
+        pts.append((cx + r * (1 - f) ** 0.8,
+                    flank_bot + (tip_y - flank_bot) * f ** 1.35))
+    for t in range(23, -1, -1):              # mirror back up the left
+        f = t / 24
+        pts.append((cx - r * (1 - f) ** 0.8,
+                    flank_bot + (tip_y - flank_bot) * f ** 1.35))
+    pts.append((cx - r, flank_top))          # left flank
+    for deg in range(180, 271, 3):           # arch: left side up to top
+        a = math.radians(deg)
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    return [(u(x), u(y)) for x, y in pts]
 
 
-def draw_patch():
-    cx = cy = S // 2
-    fill_rect(0, 0, W - 1, H - 1, NAVY_DEEP)
-
-    # faint halftone dots in the corners, screen print style
-    for gy in range(90, S, 92):
-        for gx in range(90, S, 92):
-            if math.hypot(gx - cx, gy - cy) > 990:
-                fill_circle(gx, gy, 7, (26, 44, 82))
-
-    # patch body
-    fill_circle(cx, cy, 968, CREAM)
-    fill_circle(cx, cy, 936, ORANGE)
-    fill_circle(cx, cy, 884, NAVY)
-
-    # stitched edge: cream dashes on the orange ring
-    for i in range(72):
-        a0 = i * 2 * math.pi / 72
-        arc(cx, cy, 910, a0, a0 + 0.045, 13, CREAM)
-
-    # inner field
-    fill_circle(cx, cy, 700, NAVY_DEEP)
-    fill_ring(cx, cy, 700, 684, TEAL)
-
-    # rising disc behind the operator, split into retro bands
-    disc_cx, disc_cy, disc_r = cx, cy - 60, 470
-    bands = [(MUSTARD, -470, -300), (ORANGE, -300, -130),
-             (RED, -130, 40), (ORANGE, 40, 210), (MUSTARD, 210, 470)]
-    for rgb, y_top, y_bot in bands:
-        for dy in range(y_top, y_bot):
-            if abs(dy) >= disc_r:
-                continue
-            half = math.sqrt(disc_r * disc_r - dy * dy)
-            # keep the disc inside the inner field
-            fy = disc_cy + dy
-            room = math.sqrt(max(0, 684 ** 2 - (fy - cy) ** 2))
-            half = min(half, room)
-            put_span(fy, disc_cx - half, disc_cx + half, rgb)
-    # thin navy cuts between the bands
-    for cut in (-300, -130, 40, 210):
-        fy = disc_cy + cut
-        half = math.sqrt(max(0, disc_r ** 2 - cut ** 2))
-        fill_rect(disc_cx - half, fy - 7, disc_cx + half, fy + 7, NAVY_DEEP)
-
-    # stars in the upper field
-    for sx, sy, sr in [(cx - 520, cy - 430, 34), (cx + 500, cy - 470, 28),
-                       (cx - 590, cy - 180, 24), (cx + 590, cy - 150, 24),
-                       (cx - 380, cy - 560, 22), (cx + 360, cy - 580, 20)]:
-        star(sx, sy, sr, CREAM)
-
-    # crescent moon inside the field, clear of the lettering ring
-    fill_circle(cx + 492, cy - 292, 70, CREAM)
-    fill_circle(cx + 532, cy - 318, 62, NAVY_DEEP)
-
-    # orbit ring behind the operator, ends sweeping out at the sides
-    ellipse_ring(cx, cy + 90, 660, 225, -0.30, 26, CREAM,
-                 math.radians(-12), math.radians(192))
-    sat_a = math.radians(160)
-    ex, ey = 660 * math.cos(sat_a), 225 * math.sin(sat_a)
-    ct, st = math.cos(-0.30), math.sin(-0.30)
-    sat_x = cx + ex * ct - ey * st
-    sat_y = cy + 90 + ex * st + ey * ct
-    thick_line(sat_x - 62, sat_y + 34, sat_x + 62, sat_y - 34, 18, TEAL)
-    fill_circle(sat_x, sat_y, 38, MUSTARD)
-    fill_circle(sat_x, sat_y, 16, ORANGE)
-
-    # operator head silhouette, front facing, bold and simple
-    head_cx, head_cy = cx, cy - 110
-    fill_rect(head_cx - 105, head_cy + 300, head_cx + 105,
-              head_cy + 420, INK)
-    # dome
-    fill_circle(head_cx, head_cy, 330, INK)
-    fill_rect(head_cx - 330, head_cy, head_cx + 330, head_cy + 330, INK)
-    # face plate, shorter chin than the first draft
-    fill_circle(head_cx, head_cy + 40, 262, CREAM)
-    fill_rect(head_cx - 262, head_cy + 40, head_cx + 262,
-              head_cy + 205, CREAM)
-    fill_circle(head_cx, head_cy + 205, 262, CREAM)
-    # forehead badge: small crescent between two dots
-    fill_circle(head_cx, head_cy - 128, 44, ORANGE)
-    fill_circle(head_cx + 26, head_cy - 142, 38, CREAM)
-    fill_circle(head_cx - 104, head_cy - 128, 15, TEAL)
-    fill_circle(head_cx + 104, head_cy - 128, 15, TEAL)
-    # visor band with one big amber eye
-    fill_polygon([(head_cx - 262, head_cy - 30), (head_cx + 262, head_cy - 30),
-                  (head_cx + 230, head_cy + 150), (head_cx - 230, head_cy + 150)],
-                 INK)
-    fill_circle(head_cx, head_cy + 60, 96, MUSTARD)
-    fill_circle(head_cx, head_cy + 60, 52, ORANGE)
-    fill_circle(head_cx, head_cy + 60, 24, INK)
-    fill_circle(head_cx - 34, head_cy + 26, 17, CREAM)
-    # small status lights on the visor corners
-    fill_circle(head_cx - 196, head_cy + 58, 20, TEAL)
-    fill_circle(head_cx + 196, head_cy + 58, 20, RED)
-    # mouth grille
-    for i in range(5):
-        gx = head_cx - 96 + i * 48
-        fill_rect(gx - 11, head_cy + 215, gx + 11, head_cy + 285, INK)
-    # cheek vents
-    for side in (-1, 1):
-        for i in range(3):
-            vx = head_cx + side * (168 + i * 34)
-            fill_rect(vx - 8, head_cy + 225, vx + 8, head_cy + 275, TEAL)
-    # headset: band over the dome and two ear cups
-    arc(head_cx, head_cy + 10, 372, math.pi * 1.02, math.pi * 1.98, 44, TEAL)
-    fill_circle(head_cx - 372, head_cy + 60, 86, TEAL)
-    fill_circle(head_cx + 372, head_cy + 60, 86, TEAL)
-    fill_circle(head_cx - 372, head_cy + 60, 44, NAVY)
-    fill_circle(head_cx + 372, head_cy + 60, 44, NAVY)
-    fill_circle(head_cx - 372, head_cy + 60, 18, MUSTARD)
-    fill_circle(head_cx + 372, head_cy + 60, 18, MUSTARD)
-    # microphone boom from the right cup to the mouth
-    thick_polyline([(head_cx + 372, head_cy + 130),
-                    (head_cx + 330, head_cy + 285),
-                    (head_cx + 155, head_cy + 305)], 30, TEAL)
-    fill_circle(head_cx + 142, head_cy + 307, 34, ORANGE)
-    # antenna with a lit tip, kept inside the field and off the lettering
-    thick_line(head_cx - 205, head_cy - 270, head_cx - 262,
-               head_cy - 398, 26, CREAM)
-    star(head_cx - 266, head_cy - 414, 52, MUSTARD)
-    fill_circle(head_cx - 266, head_cy - 414, 21, RED)
-
-    # shoulders drawn over the chin so the face ends in a clean jaw line.
-    # The bottom edge follows the field circle.
-    shoulder = [(head_cx - 452, cy + 470), (head_cx - 348, cy + 318),
-                (head_cx - 130, cy + 248), (head_cx + 130, cy + 248),
-                (head_cx + 348, cy + 318), (head_cx + 452, cy + 470)]
-    for i in range(13):
-        a = math.radians(47 + i * (86 / 12))
-        shoulder.append((cx + 678 * math.cos(a), cy + 678 * math.sin(a)))
-    fill_polygon(shoulder, (24, 92, 96))
-    # collar V over the shoulders
-    fill_polygon([(head_cx - 158, cy + 252), (head_cx + 158, cy + 252),
-                  (head_cx, cy + 432)], CREAM)
-    fill_polygon([(head_cx - 102, cy + 252), (head_cx + 102, cy + 252),
-                  (head_cx, cy + 380)], ORANGE)
-    fill_circle(head_cx, cy + 318, 30, NAVY)
-    star(head_cx, cy + 318, 24, MUSTARD)
-
-    # nameplate under the collar with the shift time, clear of the head
-    fill_rect(cx - 308, cy + 462, cx + 308, cy + 552, NAVY_DEEP)
-    fill_rect(cx - 308, cy + 462, cx + 308, cy + 475, MUSTARD)
-    fill_rect(cx - 308, cy + 539, cx + 308, cy + 552, MUSTARD)
-    straight_text("EST. 03:00", cx, cy + 507, 58, 15, CREAM)
-
-    # control lights high on the shoulders, away from the nameplate
-    for sx, rgb in [(cx - 360, MUSTARD), (cx + 360, RED)]:
-        fill_ring(sx, cy + 408, 42, 33, CREAM)
-        fill_circle(sx, cy + 408, 28, rgb)
-
-    # lettering on the navy ring between field and stitching
-    arc_text("NIGHT SHIFT", cx, cy, 792, -math.pi / 2, 150, 30, CREAM)
-    arc_text("OPERATOR", cx, cy, 792, math.pi / 2, 150, 30, CREAM,
-             flip=True)
-    star(cx - 792, cy, 44, MUSTARD)
-    star(cx + 792, cy, 44, MUSTARD)
+def sparkle(draw, cx, cy, r, colour):
+    pts = [(cx, cy - r), (cx + r * 0.22, cy - r * 0.22), (cx + r, cy),
+           (cx + r * 0.22, cy + r * 0.22), (cx, cy + r),
+           (cx - r * 0.22, cy + r * 0.22), (cx - r, cy),
+           (cx - r * 0.22, cy - r * 0.22)]
+    draw.polygon([(u(x), u(y)) for x, y in pts], fill=colour)
 
 
-def downscale():
-    out = bytearray(1024 * 1024 * 3)
-    for y in range(1024):
-        src0 = (2 * y) * W * 3
-        src1 = (2 * y + 1) * W * 3
-        dst = y * 1024 * 3
-        for x in range(1024):
-            i0 = src0 + 6 * x
-            i1 = src1 + 6 * x
-            j = dst + 3 * x
-            out[j] = (px[i0] + px[i0 + 3] + px[i1] + px[i1 + 3]) >> 2
-            out[j + 1] = (px[i0 + 1] + px[i0 + 4] + px[i1 + 1] + px[i1 + 4]) >> 2
-            out[j + 2] = (px[i0 + 2] + px[i0 + 5] + px[i1 + 2] + px[i1 + 5]) >> 2
-    return bytes(out)
-
-
-def write_png(path, rgb, size=1024):
-    raw = bytearray()
-    stride = size * 3
-    for y in range(size):
-        raw.append(0)
-        raw += rgb[y * stride:(y + 1) * stride]
-
-    def chunk(tag, data):
-        body = tag + data
-        return (struct.pack(">I", len(data)) + body +
-                struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
-
-    png = (b"\x89PNG\r\n\x1a\n" +
-           chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)) +
-           chunk(b"IDAT", zlib.compress(bytes(raw), 9)) +
-           chunk(b"IEND", b""))
-    with open(path, "wb") as fh:
-        fh.write(png)
-    return len(png)
+def arch_mask(cx, top_y, half_w, bottom_y):
+    mask = Image.new("L", (W, W), 0)
+    d = ImageDraw.Draw(mask)
+    d.pieslice(box(cx - half_w, top_y, cx + half_w, top_y + 2 * half_w),
+               180, 360, fill=255)
+    d.rectangle(box(cx - half_w, top_y + half_w, cx + half_w, bottom_y),
+                fill=255)
+    return mask
 
 
 def main():
-    draw_patch()
-    rgb = downscale()
-    out_dir = os.environ.get("OUTPUT_DIR", "/output")
+    img = Image.new("RGB", (W, W), NAVY)
+    draw = ImageDraw.Draw(img)
+
+    # a few faint stars on the ground outside the patch
+    for x, y, r in [(70, 120, 10), (950, 90, 12), (60, 860, 9),
+                    (962, 820, 10), (120, 470, 7), (905, 450, 7)]:
+        sparkle(draw, x, y, r, TEAL)
+
+    # ---- patch body: cream edge, navy field, stitched inner line
+    draw.polygon(shield_points(0), fill=CREAM)
+    inner = shield_points(26)
+    draw.polygon(inner, fill=NAVY_SOFT)
+
+    scene = Image.new("RGB", (W, W), NAVY_SOFT)
+    sd = ImageDraw.Draw(scene)
+
+    # halftone dots fading down the upper corners of the field
+    for row in range(9):
+        for col in range(26):
+            x = 170 + col * 27 + (13 if row % 2 else 0)
+            y = 150 + row * 27
+            if abs(x - 512) < 215 and y > 210:
+                continue                     # keep the door area clean
+            r = max(1.5, 5.5 - row * 0.55)
+            sd.ellipse(box(x - r, y - r, x + r, y + r), fill=TEAL)
+
+    # seven stars, no more
+    for x, y, r in [(238, 300, 17), (792, 282, 20), (205, 500, 13),
+                    (826, 492, 14), (300, 196, 11), (728, 188, 11),
+                    (512, 150, 0)]:
+        if r:
+            sparkle(sd, x, y, r, CREAM)
+
+    # ---- the glowing arched door, sunburst rays inside it
+    door = Image.new("RGB", (W, W), AMBER)
+    dd = ImageDraw.Draw(door)
+    for i in range(13):
+        if i % 2:
+            continue
+        a0 = math.radians(180 + i * 15)
+        a1 = math.radians(180 + (i + 1) * 15)
+        pts = [(512, 835),
+               (512 + 620 * math.cos(a0), 835 + 620 * math.sin(a0)),
+               (512 + 620 * math.cos(a1), 835 + 620 * math.sin(a1))]
+        dd.polygon([(u(x), u(y)) for x, y in pts], fill=AMBER_PALE)
+    scene.paste(door, (0, 0), arch_mask(512, 252, 196, 835))
+    sd = ImageDraw.Draw(scene)
+    # door frame: cream arch line hugging the glow
+    sd.arc(box(512 - 212, 236, 512 + 212, 236 + 424), 180, 360,
+           fill=CREAM, width=u(7))
+    sd.line([u(300), u(448), u(300), u(835)], fill=CREAM, width=u(7))
+    sd.line([u(724), u(448), u(724), u(835)], fill=CREAM, width=u(7))
+
+    # ---- skyline of server blocks along the base
+    blocks = [(150, 700, 96), (246, 648, 78), (324, 716, 70),
+              (630, 716, 70), (700, 648, 78), (778, 700, 96)]
+    for x, top, wdt in blocks:
+        sd.rectangle(box(x, top, x + wdt, 880), fill=NAVY)
+        for wy in range(top + 26, 852, 34):
+            for wx in range(x + 16, x + wdt - 10, 26):
+                if (wx * 7 + wy * 3) % 5:
+                    sd.rectangle(box(wx, wy, wx + 10, wy + 13), fill=AMBER)
+
+    # ---- the oversized key, navy against the amber door
+    # shaft and teeth first, bow on top of them
+    sd.rounded_rectangle(box(480, 452, 544, 764), radius=u(26), fill=NAVY)
+    sd.rectangle(box(544, 616, 652, 662), fill=NAVY)     # upper tooth
+    sd.rectangle(box(544, 684, 618, 730), fill=NAVY)     # lower tooth
+    sd.rectangle(box(462, 548, 562, 584), fill=NAVY)     # collar
+    sd.rectangle(box(494, 470, 503, 776), fill=AMBER_PALE)  # shaft highlight
+    # bow: thick ring holding the moon
+    sd.ellipse(box(512 - 138, 372 - 138, 512 + 138, 372 + 138), fill=NAVY)
+    sd.ellipse(box(512 - 96, 372 - 96, 512 + 96, 372 + 96), fill=CREAM)
+    # crescent: navy disc shifted right leaves a cream crescent at left
+    sd.ellipse(box(512 - 58, 372 - 92, 512 + 126, 372 + 92), fill=NAVY)
+    # operator face awake in the moon's shadow
+    for ex in (548, 592):
+        sd.ellipse(box(ex - 10, 352, ex + 10, 372), fill=AMBER)
+    for gy in (392, 406, 420):               # speaker grille, not a smile
+        sd.rounded_rectangle(box(548, gy, 592, gy + 7), radius=u(3),
+                             fill=AMBER)
+    sparkle(sd, 440, 300, 15, RED)
+
+    # clip the whole scene into the shield field
+    mask = Image.new("L", (W, W), 0)
+    ImageDraw.Draw(mask).polygon(inner, fill=255)
+    img.paste(scene, (0, 0), mask)
+    draw = ImageDraw.Draw(img)
+
+    # stitched line just inside the cream edge
+    stitch = shield_points(46)
+    for i in range(0, len(stitch) - 1, 2):
+        draw.line([stitch[i], stitch[i + 1]], fill=CREAM, width=u(4))
+
+    # ---- ribbon banners carrying the words
+    # top ribbon, red, tails tucked behind the shield edge
+    draw.polygon([(u(120), u(140)), (u(196), u(140)), (u(196), u(224)),
+                  (u(120), u(224)), (u(152), u(182))], fill=RED_DARK)
+    draw.polygon([(u(904), u(140)), (u(828), u(140)), (u(828), u(224)),
+                  (u(904), u(224)), (u(872), u(182))], fill=RED_DARK)
+    draw.rectangle(box(176, 124, 848, 208), fill=RED)
+    draw.rectangle(box(176, 124, 848, 130), fill=CREAM)
+    draw_text(draw, "NIGHT SHIFT", 512, 170, 10, 12, CREAM)
+
+    # shift hours on a navy pill above the bottom ribbon
+    draw.rounded_rectangle(box(348, 762, 676, 816), radius=u(27), fill=NAVY)
+    draw.rounded_rectangle(box(348, 762, 676, 816), radius=u(27),
+                           outline=CREAM, width=u(4))
+    draw_text(draw, "EST 03:00", 512, 790, 5, 8, AMBER_PALE)
+
+    # bottom ribbon, cream, navy letters
+    draw.polygon([(u(168), u(838)), (u(238), u(838)), (u(238), u(918)),
+                  (u(168), u(918)), (u(198), u(878))], fill=AMBER)
+    draw.polygon([(u(856), u(838)), (u(786), u(838)), (u(786), u(918)),
+                  (u(856), u(918)), (u(826), u(878))], fill=AMBER)
+    draw.rectangle(box(222, 826, 802, 916), fill=CREAM)
+    draw.rectangle(box(222, 904, 802, 916), fill=RED)
+    draw_text(draw, "OPERATOR", 512, 868, 11, 14, NAVY)
+
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, "entry.png")
-    size = write_png(path, rgb)
-    print(f"wrote {path} 1024x1024 {size} bytes")
+    final = img.resize((1024, 1024), Image.LANCZOS)
+    final.save(os.path.join(out_dir, "entry.png"), optimize=True)
+    print("wrote", os.path.join(out_dir, "entry.png"))
 
 
 if __name__ == "__main__":
